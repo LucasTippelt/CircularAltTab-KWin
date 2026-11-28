@@ -17,22 +17,52 @@ Rectangle {
   property double bgAlpha: 0.72
   property double captionFontScale: 1.5
   property bool centerOnScreen: true
+  // overall scale of the whole pie (rings + center hole)
+  property double pieScale: 1.0 // Recommended value range: 0.5-2.0
+  property string sizeMode: "thickness"   // "thickness" | "size"; See README/CHANGELOG 
 
   // max slices per ring before spilling to the next ring (≈ 360/maxPerRing° min arc)
   readonly property int maxPerRing: 8
 
-  // base sizes (DPI-aware); the actual sizes taper as window count grows
+  // base sizes (DPI-aware); pieScale/screenFit scale them uniformly, never by window count
   readonly property double baseRingHeight: Kirigami.Units.gridUnit*12
   readonly property double baseInRadius: Kirigami.Units.gridUnit*2
   readonly property double baseRingSpacing: Kirigami.Units.gridUnit*0.5
-  // 1.0 up to 4 windows, then shrinks ~3%/window, clamped to [0.55, 1.0]
-  readonly property double sizeFactor: Math.min(1.0, Math.max(0.55, 1.0-(pieces.count-4)*0.03))
   // extra shrink so the circle fits the active screen; set by main.qml before showing
   property double screenFit: 1.0
-  property double ringHeight: baseRingHeight*sizeFactor*screenFit
-  property double inRadius: baseInRadius*sizeFactor*screenFit
-  property double ringSpacing: baseRingSpacing*sizeFactor*screenFit
+
   readonly property int ringsCount: _private.ringPieces.length
+
+  // Keep the original ring thickness in thickness mode.
+  readonly property double unitThickness: baseRingHeight*pieScale*screenFit
+  // "size" mode target: the single-ring footprint, so R=1 looks identical in both modes
+  readonly property double targetE: (baseInRadius+baseRingHeight)*pieScale*screenFit
+
+  readonly property double inRadius: baseInRadius*pieScale*screenFit
+  readonly property double ringSpacing: baseRingSpacing*pieScale*screenFit
+  // inner/base ring thickness: uniform in "thickness" mode; solved so the pie fits targetE in "size" mode,
+  // floored for pathological ring counts so Canvas math never sees a <=0 thickness
+  readonly property double ringHeight: (sizeMode!=="size" || ringsCount<=0) ? unitThickness : Math.max((targetE-inRadius-(ringsCount-1)*ringSpacing)/ringsCount, unitThickness*0.1)
+
+  // total radius from center to outer edge (= targetE in "size" mode unless the floor clamp kicks in).
+  // Pure function of (f, ringsCount, sizeMode, pieScale): main.qml computes screen-fit clamping and window positioning
+  // arithmetically via extentAtFit() instead of reading implicitWidth/Height - those bindings can be mid-update when
+  // positionPie() runs during a resize while open, so the sizing math must not depend on their current value.
+  function extentAtFit(f) {
+    const iR =baseInRadius*pieScale*f;
+    if ( ringsCount<=0 ) { return iR; }
+    const sP =baseRingSpacing*pieScale*f;
+    const uT =baseRingHeight*pieScale*f;
+    if ( sizeMode==="size" ) {
+      const tE =(baseInRadius+baseRingHeight)*pieScale*f;
+      const h  =Math.max((tE-iR-(ringsCount-1)*sP)/ringsCount, uT*0.1);
+      return iR+ringsCount*h+(ringsCount-1)*sP;
+    }
+    return iR+ringsCount*uT+(ringsCount-1)*sP;
+  }
+
+  readonly property double radialExtent: extentAtFit(screenFit)
+
   property alias bg: bg
 
   // angle and caption of the selected piece - drives the center pointer/label
@@ -44,8 +74,8 @@ Rectangle {
   signal clicked(var mouse);
   signal closeRequested(int idx);
 
-  // base size + padding for 1.06x scale (wider piece = chord1 + 2*offset)
-  implicitHeight: inRadius*2+(ringHeight+ringSpacing)*ringsCount*2 + 0.14*((ringHeight+ringSpacing)*ringsCount+inRadius)
+  // base size + padding for 1.06x scale (wider piece = chord1 + 2*offset); only R-1 gaps between R rings
+  implicitHeight: radialExtent*2+0.14*(radialExtent+inRadius)
   implicitWidth: implicitHeight
 
   QtObject {
@@ -129,6 +159,19 @@ Rectangle {
     else { pie.current =(pie.current+step+pieces.count)%pieces.count; }
   }
 
+  // model index of the currently-focused window, matched BY IDENTITY against KWin.Workspace.activeWindow. Used to
+  // capture "the original window" on open without trusting currentIndex (which carries leftover/polluted state).
+  function findActiveIndex() {
+    var aw =KWin.Workspace.activeWindow;
+    if (!aw) { return -1; }
+    var target =String(aw.internalId);
+    for (var i=0;i<pieces.count;i++) {
+      var it =pieces.itemAt(i);
+      if (it && String(it.windowId)===target) { return i; }
+    }
+    return -1;
+  }
+
   Kirigami.PlaceholderMessage {
     anchors.centerIn: parent
     width: parent.width*0.5
@@ -148,7 +191,7 @@ Rectangle {
       id: bg
       anchors.fill: parent
       // bg covers only the pie content, not the scale padding
-      anchors.margins: 0.07*((ringHeight+ringSpacing)*ringsCount+inRadius)
+      anchors.margins: 0.07*(radialExtent+inRadius)
       radius: width/2
       color: "transparent"
     }
@@ -166,10 +209,6 @@ Rectangle {
       mouse.accepted =false;
       if ( !containsMouse ) { return; }
       pie.current =getPieIdx(mouse.x, mouse.y);
-    }
-
-    onContainsMouseChanged: {
-      if ( !containsMouse ) { pie.current =-1; }
     }
 
     Repeater {

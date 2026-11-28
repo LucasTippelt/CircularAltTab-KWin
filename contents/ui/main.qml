@@ -5,6 +5,8 @@ import org.kde.kwin as KWin
 KWin.TabBoxSwitcher {
   id: tabBox
 
+  // anchor center for cursor mode (centerOnScreen=false), captured at open so a resize while open
+  // (e.g. closing a window drops a ring) re-anchors to the same spot instead of chasing the live cursor
   property var openAnchor: null
 
   Window {
@@ -33,6 +35,10 @@ KWin.TabBoxSwitcher {
         }
       }
 
+      // closing a window while open can drop a ring (9->8) and resize the pie; re-derive size+position, but DEFERRED:
+      // positionPie() writes screenFit, which must not happen inside this binding's own delivery chain - QML's binding-loop
+      // detection would abort the update in progress. The timer coalesces bursts into one pass; x/y were set once at show time,
+      // so without the re-derive the top-left stays put and the center drifts off-anchor.
       onImplicitWidthChanged: if ( tabBox.visible ) { requestReposition(); }
 
       onClicked: {
@@ -132,27 +138,33 @@ KWin.TabBoxSwitcher {
     }
   }
 
-  function naturalPieSize() {
-    const iR =pie.baseInRadius*pie.sizeFactor;
-    const rH =pie.baseRingHeight*pie.sizeFactor;
-    const sP =pie.baseRingSpacing*pie.sizeFactor;
-    const rC =pie.ringsCount;
-    return iR*2+(rH+sP)*rC*2+0.14*((rH+sP)*rC+iR);
-  }
-
+  // (re)compute the screen-fit clamp + wnd position from current geometry: fit-to-screen first, then center on the anchor
+  // point (screen center for centerOnScreen, open-time cursor otherwise), then clamp to the active screen.
+  // All sizing is ARITHMETIC via pie.extentAtFit(f): geometry is linear in screenFit, so extentAtFit(1.0) gives the exact
+  // unclamped width and hence the clamp factor; the final size/position derive from the just-written fit. positionPie() never
+  // reads implicitWidth/Height - they can be mid-update when this runs during a resize while open. Recomputing everything
+  // from current geometry on every call keeps it idempotent across the show and resize-while-open paths; the latter calls
+  // here deferred (requestReposition/repositionTimer) so the screenFit write never happens inside an implicitWidth binding's
+  // delivery chain, which QML's binding-loop detection would abort.
   function positionPie() {
     let g =tabBox.screenGeometry;
     const validScreen =g && g.width>0 && g.height>0;
-    const naturalSize =naturalPieSize();
-    let fit =1.0;
-
     if ( validScreen ) {
+      // natural (unclamped) width at f=1: geometry is linear in screenFit, so this gives the exact clamp factor.
+      // same expression as Pie.qml's implicitWidth (radialExtent*2 + 0.14*(radialExtent+inRadius))
+      const e1 =pie.extentAtFit(1.0);
+      const w1 =e1*2+0.14*(e1+pie.baseInRadius*pie.pieScale);
+      // shrink further if the natural size (many windows -> more rings in "thickness" mode) would overflow the screen;
+      // ring thickness itself is independent of window count
       const margin =0.95;
-      fit =Math.min(1.0, g.width*margin/naturalSize, g.height*margin/naturalSize);
+      const fit =Math.min(1.0, g.width*margin/w1, g.height*margin/w1);
+      if ( Math.abs(fit-pie.screenFit)>1e-9 ) { pie.screenFit =fit; }   // write only on change - avoids churn and spurious resize events
     }
-    pie.screenFit =fit;
-    const size =naturalSize*fit;
-
+    // true size after the write above - arithmetic from the just-written value, so this stays correct even if the binding
+    // cascade settles one frame late (inRadius at the new fit = baseInRadius*pieScale*screenFit)
+    const e =pie.extentAtFit(pie.screenFit);
+    const w =e*2+0.14*(e+pie.baseInRadius*pie.pieScale*pie.screenFit);
+    // center on screen or cursor, then clamp to the screen so the pie never opens off-screen
     let ax, ay;
     if ( pie.centerOnScreen && validScreen ) {
       ax =g.x+g.width/2;
@@ -164,33 +176,25 @@ KWin.TabBoxSwitcher {
       ax =KWin.Workspace.cursorPos.x;
       ay =KWin.Workspace.cursorPos.y;
     }
-
-    wnd.x =ax-size/2;
-    wnd.y =ay-size/2;
+    wnd.x =ax-w/2;
+    wnd.y =ay-w/2;
     if ( validScreen ) {
-      wnd.x =Math.max(g.x, Math.min(wnd.x, g.x+g.width-size));
-      wnd.y =Math.max(g.y, Math.min(wnd.y, g.y+g.height-size));
+      wnd.x =Math.max(g.x, Math.min(wnd.x, g.x+g.width-w));
+      wnd.y =Math.max(g.y, Math.min(wnd.y, g.y+g.height-w));
     }
   }
 
-  Timer {
-    id: repositionTimer
-    interval: 0
-    onTriggered: tabBox.positionPie();
-  }
-
-  function requestReposition() {
-    if ( !repositionTimer.running ) { repositionTimer.start(); }
-  }
+  // deferred, coalesced repositioning while open - see positionPie() for why this must not run inside onImplicitWidthChanged
+  Timer { id: repositionTimer; interval: 0; onTriggered: tabBox.positionPie(); }
+  function requestReposition() { if ( !repositionTimer.running ) { repositionTimer.start(); } }
 
   onVisibleChanged: {
     if ( visible ) {
       // reset current BEFORE updateData so bindings re-evaluate after delegates are created
       pie.current =-1;
-      pie.screenFit =1.0;
       tabBox.openAnchor =Qt.point(KWin.Workspace.cursorPos.x, KWin.Workspace.cursorPos.y);
       pie.updateData();
-      positionPie();
+      positionPie();   // synchronous here is safe: show-time sizing never runs inside a binding delivery chain; any resize it triggers re-enters only via the deferred requestReposition()
       wnd.visible =true;
       pie.opacity =1.0;
       // restore current after Repeater created delegates, otherwise itemAt(current)==null
@@ -203,7 +207,11 @@ KWin.TabBoxSwitcher {
   Timer {
     id: showSelectTimer
     interval: 50
-    onTriggered: pie.current = tabBox.currentIndex
+    onTriggered: {
+      var aw =KWin.Workspace.activeWindow;
+      var activeIdx =pie.findActiveIndex();
+      pie.current =(activeIdx>=0) ? activeIdx : tabBox.currentIndex;
+    }
   }
 
   onCurrentIndexChanged: {
